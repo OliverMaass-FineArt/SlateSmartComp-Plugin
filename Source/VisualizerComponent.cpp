@@ -1,5 +1,6 @@
 #include "VisualizerComponent.h"
 #include <algorithm>
+#include <cmath>
 
 namespace slatedsp
 {
@@ -45,7 +46,6 @@ void VisualizerComponent::paint(juce::Graphics& g)
     // 1. Input Spectrum Curve (subtle cyan ghost)
     juce::Path inPath;
     juce::Path outPath;
-    juce::Path attenFill;
 
     for (int i = 0; i < SpectralBalancer4Band::kNumDisplayBins; ++i)
     {

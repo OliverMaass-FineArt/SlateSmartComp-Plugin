@@ -56,11 +56,14 @@ private:
     slatedsp::TruePeakLimiter truePeakLimiter;
 
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
-    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Linear> lookaheadDelay { 4096 };
-    juce::dsp::IIR::Filter<float> sidechainHpfL, sidechainHpfR;
+    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Linear> wetLookaheadDelay { 4096 };
+    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Linear> dryLookaheadDelay { 4096 };
+    slatedsp::StereoBiquad sidechainHpf;
 
-    juce::AudioBuffer<float> dryBuffer;
-    float compEnvelope = 0.0f;
+    std::array<float, 4> lastBandRatios { 0.28f, 0.25f, 0.27f, 0.20f };
+    float rmsDetector = 0.0f;
+    float fastReleaseEnv = 0.0f;
+    float slowReleaseEnv = 0.0f;
     int currentOversamplingIdx = 1;
 
     void updateParameterFromEngineer(const juce::String& paramId, float value);

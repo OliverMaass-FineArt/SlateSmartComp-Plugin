@@ -19,14 +19,14 @@ void SmartEngineerDSP::prepare(double sampleRate, int /*maxBlockSize*/)
 
 void SmartEngineerDSP::reset()
 {
-    prevEnvelope = 0.0f;
     shortTermPower = 1e-6f;
     transientFast = 0.0f;
     transientSlow = 1e-5f;
     smoothedState = CompressorParameters{};
 }
 
-AnalysisSnapshot SmartEngineerDSP::analyzeBlock(const juce::AudioBuffer<float>& buffer)
+AnalysisSnapshot SmartEngineerDSP::analyzeBlock(const juce::AudioBuffer<float>& buffer,
+                                                const std::array<float, 4>& spectralRatios)
 {
     AnalysisSnapshot out;
     const int numChannels = buffer.getNumChannels();
@@ -34,29 +34,29 @@ AnalysisSnapshot SmartEngineerDSP::analyzeBlock(const juce::AudioBuffer<float>& 
     if (numChannels == 0 || numSamples == 0)
         return out;
 
-    double sumSq = 0.0;
+    double sumSqMid = 0.0;
+    double sumSqSide = 0.0;
     float peak = 0.0f;
     double fluxSum = 0.0;
 
     float prevMono = 0.0f;
     for (int i = 0; i < numSamples; ++i)
     {
-        float mono = 0.0f;
-        for (int ch = 0; ch < numChannels; ++ch)
-        {
-            const float s = buffer.getSample(ch, i);
-            peak = std::max(peak, std::abs(s));
-            mono += s;
-        }
-        mono /= static_cast<float>(numChannels);
-        sumSq += static_cast<double>(mono) * static_cast<double>(mono);
+        const float l = buffer.getSample(0, i);
+        const float r = (numChannels > 1) ? buffer.getSample(1, i) : l;
+        peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
 
-        const float diff = std::abs(mono - prevMono);
+        const float mid = 0.5f * (l + r);
+        const float side = 0.5f * (l - r);
+        sumSqMid += static_cast<double>(mid) * static_cast<double>(mid);
+        sumSqSide += static_cast<double>(side) * static_cast<double>(side);
+
+        const float diff = std::abs(mid - prevMono);
         fluxSum += static_cast<double>(diff);
-        prevMono = mono;
+        prevMono = mid;
     }
 
-    const float blockRms = std::sqrt(static_cast<float>(sumSq / static_cast<double>(numSamples)));
+    const float blockRms = std::sqrt(static_cast<float>((sumSqMid + sumSqSide) / static_cast<double>(numSamples)));
     const float rmsDb = linToDb(blockRms);
     const float peakDb = linToDb(peak);
 
@@ -65,16 +65,22 @@ AnalysisSnapshot SmartEngineerDSP::analyzeBlock(const juce::AudioBuffer<float>& 
     shortTermPower += lufsAlpha * ((blockRms * blockRms) - shortTermPower);
 
     const float meanFlux = static_cast<float>(fluxSum / static_cast<double>(numSamples));
-    const float tFastAlpha = 1.0f - std::exp(-blockSec / 0.020f);
-    const float tSlowAlpha = 1.0f - std::exp(-blockSec / 0.500f);
+    const float tFastAlpha = 1.0f - std::exp(-blockSec / 0.015f);
+    const float tSlowAlpha = 1.0f - std::exp(-blockSec / 0.450f);
     transientFast += tFastAlpha * (meanFlux - transientFast);
     transientSlow += tSlowAlpha * (meanFlux - transientSlow);
 
     out.rmsDb = rmsDb;
     out.truePeakDb = peakDb;
     out.crestFactorDb = clampf(peakDb - rmsDb, 1.0f, 24.0f);
-    out.transientDensity = clampf((transientFast / std::max(transientSlow, 1e-5f) - 0.8f) * 0.5f, 0.0f, 1.0f);
+    out.transientDensity = clampf((transientFast / std::max(transientSlow, 1e-5f) - 0.75f) * 0.55f, 0.0f, 1.0f);
     out.shortTermLufs = linToDb(std::sqrt(shortTermPower)) - 0.691f;
+
+    out.subEnergyRatio = spectralRatios[0];
+    out.lowMidMudRatio = spectralRatios[1];
+    out.harshPresenceRatio = spectralRatios[2];
+    out.airRatio = spectralRatios[3];
+    out.stereoWidthRatio = clampf(static_cast<float>(sumSqSide / std::max(sumSqMid + sumSqSide, 1e-9)), 0.0f, 1.0f);
     return out;
 }
 
@@ -89,57 +95,104 @@ CompressorParameters SmartEngineerDSP::computeOptimalParameters(
     const bool isMaster = (config.mode == ProcessingMode::MasterBus);
     const float intensity = clampf(config.smartIntensity, 0.0f, 1.0f);
 
-    // 1. Optimal Threshold tracks RMS + Crest Factor for controlled 1.5 - 6 dB GR
-    const float desiredGr = isMaster ? (1.8f + intensity * 2.2f) : (3.0f + intensity * 4.5f);
-    target.thresholdDb = clampf(analysis.rmsDb - (analysis.crestFactorDb * 0.25f) + 4.5f - desiredGr, -42.0f, -2.0f);
-
-    // 2. Ratio adapts to crest factor & mode (gentle glue on Master Bus, firmer control on tracks)
-    if (isMaster)
+    // Silence/noise-floor guardrail: hold gentle neutral settings below -54 dBFS
+    if (analysis.rmsDb < -54.0f)
     {
-        target.ratio = clampf(1.5f + (analysis.crestFactorDb - 6.0f) * 0.14f * intensity, 1.3f, 3.2f);
-        target.kneeDb = clampf(6.0f + intensity * 6.0f, 2.0f, 14.0f);
+        target.thresholdDb = -20.0f;
+        target.ratio = isMaster ? 1.8f : 2.5f;
+        target.attackMs = isMaster ? 24.0f : 22.0f;
+        target.releaseMs = isMaster ? 140.0f : 90.0f;
+        target.kneeDb = 6.0f;
+        target.spectralAmount = 0.35f * intensity;
+        target.scHpfHz = isMaster ? 70.0f : 95.0f;
+        target.stereoLinkPct = 85.0f;
+        target.mixPct = isMaster ? 100.0f : 85.0f;
+        target.makeupDb = 0.0f;
+        target.ceilingDb = isMaster ? -1.00f : -0.3f;
     }
     else
     {
-        target.ratio = clampf(2.2f + (analysis.crestFactorDb - 5.0f) * 0.35f * intensity, 1.8f, 8.0f);
-        target.kneeDb = clampf(3.0f + (1.0f - analysis.transientDensity) * 6.0f, 1.0f, 12.0f);
+        // Rule 1: Sub-bass & Punch Protection ("Thrust" Sidechain HPF)
+        // High sub-weight signals (drum loops, kick/bass) raise SC HPF so sub energy doesn't pump or choke
+        if (isMaster)
+        {
+            target.scHpfHz = clampf(55.0f + analysis.subEnergyRatio * 110.0f, 45.0f, 120.0f);
+        }
+        else
+        {
+            const float kickBias = (config.subPresetIndex == 0 || config.subPresetIndex == 2) ? 20.0f : 0.0f;
+            target.scHpfHz = clampf(75.0f + analysis.subEnergyRatio * 130.0f + kickBias, 60.0f, 165.0f);
+        }
+
+        // Rule 2: Transient-Preserving Attack & Groove-Locked Auto-Release
+        // Percussive material (high crest + high transientDensity) opens Attack (20-38ms) so punch hits untouched
+        const float punchFactor = clampf((analysis.crestFactorDb - 6.0f) / 10.0f * 0.6f + analysis.transientDensity * 0.4f, 0.0f, 1.0f);
+        if (isMaster)
+        {
+            target.attackMs = clampf(16.0f + punchFactor * 24.0f, 10.0f, 45.0f);
+            target.releaseMs = clampf(165.0f - analysis.transientDensity * 75.0f, 70.0f, 280.0f);
+        }
+        else
+        {
+            target.attackMs = clampf(14.0f + punchFactor * 26.0f, 8.0f, 45.0f);
+            target.releaseMs = clampf(110.0f - analysis.transientDensity * 55.0f, 45.0f, 240.0f);
+        }
+
+        // Rule 3: Musical Target Gain Reduction (1.5-3.5 dB Master Glue, 2.5-5.5 dB Track Punch)
+        const float desiredGr = isMaster ? (1.4f + intensity * 2.1f) : (2.2f + intensity * 3.4f);
+        target.thresholdDb = clampf(analysis.rmsDb + 2.5f - desiredGr * 1.45f, -38.0f, -4.0f);
+
+        if (isMaster)
+        {
+            target.ratio = clampf(1.4f + (analysis.crestFactorDb - 5.5f) * 0.12f * intensity, 1.3f, 2.8f);
+            target.kneeDb = clampf(7.0f + intensity * 6.0f, 4.0f, 14.0f);
+        }
+        else
+        {
+            target.ratio = clampf(2.0f + (analysis.crestFactorDb - 5.0f) * 0.25f * intensity, 1.8f, 5.5f);
+            target.kneeDb = clampf(4.5f + (1.0f - analysis.transientDensity) * 5.0f, 3.0f, 12.0f);
+        }
+
+        // Rule 4: Stereo Link adapts to stereo width (tighter mono focus on kick/bass, open sides on wide masters)
+        target.stereoLinkPct = isMaster
+            ? clampf(82.0f - analysis.stereoWidthRatio * 24.0f, 55.0f, 95.0f)
+            : clampf(92.0f - analysis.stereoWidthRatio * 15.0f, 70.0f, 100.0f);
+
+        // Rule 5: Spectral Balance responds to mud (160-450Hz) & harshness (2.2-5kHz)
+        const float spectralExcess = std::max(0.0f, analysis.lowMidMudRatio - 0.26f)
+                                   + std::max(0.0f, analysis.harshPresenceRatio - 0.27f);
+        target.spectralAmount = clampf((isMaster ? 0.38f : 0.55f) * intensity + spectralExcess * 1.4f, 0.0f, 0.95f);
+
+        // Rule 6: Extreme-Settings NY Parallel Safety & Equal-Loudness Auto-Makeup
+        const float activeThresh = locks.threshold ? manualValues.thresholdDb : target.thresholdDb;
+        const float activeRatio = locks.ratio ? manualValues.ratio : target.ratio;
+        const float estOver = std::max(0.0f, analysis.rmsDb + 2.0f - activeThresh);
+        const float estGr = estOver * (1.0f - 1.0f / std::max(activeRatio, 1.01f));
+
+        // If manual settings or signal push GR > 6 dB, pull Mix back into punchy NY Parallel zone
+        // and soften the knee so even extreme settings sound thick and musical
+        if (!locks.knee && estGr > 6.0f)
+            target.kneeDb = clampf(target.kneeDb + (estGr - 6.0f) * 0.8f, 4.0f, 16.0f);
+
+        if (isMaster)
+        {
+            target.mixPct = (estGr > 5.0f) ? clampf(100.0f - (estGr - 5.0f) * 4.5f, 65.0f, 100.0f) : 100.0f;
+        }
+        else
+        {
+            const float baseMix = 92.0f - analysis.transientDensity * 14.0f * intensity;
+            const float extremePullback = (estGr > 5.5f) ? (estGr - 5.5f) * 4.0f : 0.0f;
+            target.mixPct = clampf(baseMix - extremePullback, 48.0f, 100.0f);
+        }
+
+        const float effectiveGr = estGr * (locks.mix ? manualValues.mixPct * 0.01f : target.mixPct * 0.01f);
+        const float lufsDelta = clampf(config.targetLufs - analysis.shortTermLufs, -3.5f, 6.0f);
+        target.makeupDb = clampf(effectiveGr * 0.78f + lufsDelta * 0.25f, -4.0f, 12.0f);
+        target.ceilingDb = isMaster ? -1.00f : -0.3f;
     }
-
-    // 3. Program-dependent Attack & Release (preserve punch when transientDensity is high)
-    if (isMaster)
-    {
-        target.attackMs = clampf(18.0f + analysis.transientDensity * 22.0f, 8.0f, 55.0f);
-        target.releaseMs = clampf(140.0f - analysis.transientDensity * 60.0f, 60.0f, 320.0f);
-        target.scHpfHz = clampf(55.0f + analysis.subEnergyRatio * 35.0f, 30.0f, 110.0f);
-        target.stereoLinkPct = clampf(78.0f + intensity * 14.0f, 50.0f, 100.0f);
-    }
-    else
-    {
-        target.attackMs = clampf(6.0f + analysis.transientDensity * 28.0f, 1.5f, 45.0f);
-        target.releaseMs = clampf(95.0f + (1.0f - analysis.transientDensity) * 140.0f, 35.0f, 400.0f);
-        target.scHpfHz = (config.subPresetIndex == 2) ? 45.0f : 95.0f;
-        target.stereoLinkPct = 95.0f;
-    }
-
-    // 4. Spectral Balance amount responds to mud/harshness deviation
-    const float spectralTiltImbalance = std::abs(analysis.lowMidMudRatio - 0.25f) + std::abs(analysis.harshPresenceRatio - 0.25f);
-    target.spectralAmount = clampf((isMaster ? 0.42f : 0.62f) * intensity + spectralTiltImbalance * 0.45f, 0.0f, 1.0f);
-
-    target.mixPct = isMaster ? 100.0f : clampf(100.0f - analysis.transientDensity * 18.0f * intensity, 65.0f, 100.0f);
-    target.ceilingDb = isMaster ? -1.00f : -0.3f;
-
-    // 5. Compensate unlocked parameters if user locked Threshold or Ratio manually
-    const float activeThresh = locks.threshold ? manualValues.thresholdDb : target.thresholdDb;
-    const float activeRatio = locks.ratio ? manualValues.ratio : target.ratio;
-    const float estOver = std::max(0.0f, analysis.rmsDb + 3.0f - activeThresh);
-    const float estGr = estOver * (1.0f - 1.0f / std::max(activeRatio, 1.01f));
-
-    // Auto-makeup gain aims toward target LUFS while protecting headroom
-    const float lufsDelta = clampf(config.targetLufs - analysis.shortTermLufs, -4.0f, 8.0f);
-    target.makeupDb = clampf(estGr * 0.72f + lufsDelta * 0.35f, -6.0f, 14.0f);
 
     // Smooth unlocked parameters using engineerSpeed
-    const float tauSec = clampf(1.8f - (config.engineerSpeed / 100.0f) * 1.45f, 0.18f, 2.0f);
+    const float tauSec = clampf(1.6f - (config.engineerSpeed / 100.0f) * 1.25f, 0.22f, 1.8f);
     const float alpha = 1.0f - std::exp(-static_cast<float>(blockDurationSec) / tauSec);
 
     auto smoothOrLock = [alpha](float& state, float tgt, float manualVal, bool locked) -> float

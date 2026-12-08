@@ -41,14 +41,14 @@ struct CompressorParameters
 {
     float thresholdDb = -18.0f;
     float ratio = 3.0f;
-    float attackMs = 12.0f;
-    float releaseMs = 120.0f;
+    float attackMs = 22.0f;
+    float releaseMs = 110.0f;
     float kneeDb = 6.0f;
     float spectralAmount = 0.55f; // 0..1
-    float scHpfHz = 80.0f;
+    float scHpfHz = 95.0f;
     float stereoLinkPct = 85.0f;
     float mixPct = 100.0f;
-    float makeupDb = 2.0f;
+    float makeupDb = 1.5f;
     float ceilingDb = -1.00f;
 };
 
@@ -63,6 +63,7 @@ struct AnalysisSnapshot
     float lowMidMudRatio = 0.25f;
     float harshPresenceRatio = 0.25f;
     float airRatio = 0.25f;
+    float stereoWidthRatio = 0.25f;
 };
 
 class SmartEngineerDSP
@@ -71,7 +72,8 @@ public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
 
-    AnalysisSnapshot analyzeBlock(const juce::AudioBuffer<float>& buffer);
+    AnalysisSnapshot analyzeBlock(const juce::AudioBuffer<float>& buffer,
+                                  const std::array<float, 4>& spectralRatios);
 
     CompressorParameters computeOptimalParameters(
         const AnalysisSnapshot& analysis,
@@ -82,7 +84,6 @@ public:
 
 private:
     double fs = 48000.0;
-    float prevEnvelope = 0.0f;
     float shortTermPower = 1e-6f;
     float transientFast = 0.0f;
     float transientSlow = 1e-5f;
